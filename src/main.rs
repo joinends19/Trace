@@ -100,7 +100,7 @@ async fn main() {
 #[poise::command(
     prefix_command,
     slash_command,
-    aliases("ls", "help", "?", "commands")
+    aliases("ls", "help", "commands", "?")
 )]
 async fn list(ctx: Context<'_>) -> Result<(), Error> {
     let mut command_names: Vec<String> = Vec::new();
@@ -114,7 +114,11 @@ async fn list(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-#[poise::command(prefix_command)]
+#[poise::command(
+    prefix_command,
+    slash_command,
+    description_localized("en-US", "Generates and configures a complete Discord server structure based on a specified theme using AI")
+)]
 async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
     ctx.defer().await?;
 
