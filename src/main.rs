@@ -49,7 +49,14 @@ async fn main() {
         | serenity::GatewayIntents::MESSAGE_CONTENT;
 
     let options = poise::FrameworkOptions {
-        commands: vec![ping(), create_server()],
+        commands: vec![create_server(), list()],
+        prefix_options: poise::PrefixFrameworkOptions {
+            prefix: Some("!".to_string()),
+            additional_prefixes: vec![
+                poise::Prefix::Literal("/"),
+            ],
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -90,13 +97,24 @@ async fn main() {
     );
 }
 
-#[poise::command(slash_command, prefix_command)]
-async fn ping(ctx: Context<'_>) -> Result<(), Error> {
-    ctx.say("Pong!").await?;
+#[poise::command(
+    prefix_command,
+    slash_command,
+    aliases("ls", "help", "?", "commands")
+)]
+async fn list(ctx: Context<'_>) -> Result<(), Error> {
+    let mut command_names: Vec<String> = Vec::new();
+    for cmd in &ctx.framework().options().commands {
+        if cmd.name != "list" {
+            command_names.push(format!("!{}", cmd.name));
+        }
+    }
+    let response = format!("Available commands:\n{}", command_names.join("\n"));
+    ctx.say(response).await?;
     Ok(())
 }
 
-#[poise::command(slash_command)]
+#[poise::command(prefix_command)]
 async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
     ctx.defer().await?;
 
@@ -113,24 +131,61 @@ async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
     let config = generate_server_config(&theme, server_type, is_community).await?;
 
     // 1. Set server name
-    guild_id.edit(ctx, serenity::builder::EditGuild::new().name(&config.server_name)).await?;
+    if let Err(e) = guild_id.edit(ctx, serenity::builder::EditGuild::new().name(&config.server_name)).await {
+        eprintln!("Failed to edit guild name: {:?}", e);
+    }
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
     // 2. Set server icon
     if let Ok(icon_bytes) = generate_image(&config.server_icon_prompt).await {
         let icon = serenity::builder::CreateAttachment::bytes(icon_bytes, "icon.png");
-        guild_id.edit(ctx, serenity::builder::EditGuild::new().icon(Some(&icon))).await?;
+        if let Err(e) = guild_id.edit(ctx, serenity::builder::EditGuild::new().icon(Some(&icon))).await {
+            eprintln!("Failed to edit guild icon: {:?}", e);
+        }
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     }
 
-    // 3. Set server banner (if not community)
+    // 3. Set server banner (if not community and server has required boost level)
     if !is_community {
         if let Ok(banner_bytes) = generate_image(&config.server_banner_prompt).await {
-            let banner_base64 = general_purpose::STANDARD.encode(&banner_bytes);
-            guild_id.edit(ctx, serenity::builder::EditGuild::new().banner(Some(banner_base64))).await?;
+            let banner_base64 = format!("data:image/png;base64,{}", general_purpose::STANDARD.encode(&banner_bytes));
+            if let Err(e) = guild_id.edit(ctx, serenity::builder::EditGuild::new().banner(Some(banner_base64))).await {
+                eprintln!("Failed to edit guild banner (may require Server Boost Level 2): {:?}", e);
+            }
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
         }
     }
+
+    // Determine bot's highest role position to prevent 403 Forbidden on role hierarchy and permissions
+    let current_user = ctx.serenity_context().http.get_current_user().await?;
+    let bot_member = guild_id.member(ctx, current_user.id).await.ok();
+    let guild_roles = guild_id.roles(ctx).await.unwrap_or_default();
+    let max_bot_pos = bot_member
+        .as_ref()
+        .map(|m| {
+            m.roles
+                .iter()
+                .filter_map(|r| guild_roles.get(r).map(|role| role.position))
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+
+    let bot_permissions = bot_member
+        .as_ref()
+        .and_then(|m| guild.role_permutations().ok().or(None))
+        .map(|_| {
+            let mut perms = serenity::model::Permissions::empty();
+            if let Some(m) = &bot_member {
+                for r in &m.roles {
+                    if let Some(role) = guild_roles.get(r) {
+                        perms |= role.permissions;
+                    }
+                }
+            }
+            perms
+        })
+        .unwrap_or_else(serenity::model::Permissions::all);
 
     // 4. Create roles
     for role_config in &config.roles {
@@ -139,10 +194,22 @@ async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
             permissions |= parse_permission(perm);
         }
 
+        // Discord forbids granting permissions or setting a position equal to or higher than the bot's own
+        if !bot_permissions.contains(serenity::model::Permissions::ADMINISTRATOR) {
+            permissions &= bot_permissions;
+        }
+
         let mut role_builder = serenity::builder::EditRole::new()
             .name(&role_config.name)
-            .position(role_config.position) // Now correctly u16
             .permissions(permissions);
+
+        // Only set position if it is below the bot's highest role position
+        if max_bot_pos > 1 {
+            let clamped_pos = role_config.position.min(max_bot_pos.saturating_sub(1));
+            if clamped_pos > 0 {
+                role_builder = role_builder.position(clamped_pos);
+            }
+        }
 
         if let Some(color_str) = &role_config.color {
             if let Ok(color) = u32::from_str_radix(color_str.trim_start_matches('#'), 16) {
@@ -150,18 +217,26 @@ async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
             }
         }
 
-        guild_id.create_role(ctx, role_builder).await?;
+        if let Err(e) = guild_id.create_role(ctx, role_builder).await {
+            eprintln!("Failed to create role '{}': {:?}", role_config.name, e);
+        }
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     }
 
     // 5. Create categories
     let mut category_ids = std::collections::HashMap::new();
     for cat_name in &config.categories {
-        let channel = guild_id.create_channel(
+        match guild_id.create_channel(
             ctx, 
             serenity::builder::CreateChannel::new(cat_name).kind(serenity::model::channel::ChannelType::Category)
-        ).await?;
-        category_ids.insert(cat_name.clone(), channel.id);
+        ).await {
+            Ok(channel) => {
+                category_ids.insert(cat_name.clone(), channel.id);
+            }
+            Err(e) => {
+                eprintln!("Failed to create category '{}': {:?}", cat_name, e);
+            }
+        }
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     }
 
@@ -186,7 +261,9 @@ async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
             channel_builder = channel_builder.category(cat_id);
         }
 
-        guild_id.create_channel(ctx, channel_builder).await?;
+        if let Err(e) = guild_id.create_channel(ctx, channel_builder).await {
+            eprintln!("Failed to create channel '{}': {:?}", channel_config.name, e);
+        }
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
     }
 
@@ -245,7 +322,7 @@ async fn generate_server_config(theme: &str, server_type: &str, is_community: bo
         }
 
         let res = client
-            .post(format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key={}", api_key))
+            .post(format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={}", api_key))
             .json(&serde_json::json!({
                 "contents": [{"parts": [{"text": format!("Theme: {}", theme)}]}],
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
