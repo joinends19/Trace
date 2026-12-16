@@ -99,7 +99,7 @@ async fn ping(ctx: Context<'_>) -> Result<(), Error> {
 #[poise::command(slash_command)]
 async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
     ctx.defer().await?;
-
+}
     let guild_id = ctx.guild_id().ok_or("Must be used in a server")?;
     let guild = guild_id.to_partial_guild(ctx).await?;
 
