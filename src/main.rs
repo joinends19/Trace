@@ -84,7 +84,9 @@ async fn main() {
                 eprintln!("Client error: {:?}", e);
             }
         },
-        let async { _ = axum::serve(listener, app).await;
+        async {
+        let mut _ = axum::serve(listener, app).await;
+        }    
         }
     );
 }
