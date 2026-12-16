@@ -1,0 +1,309 @@
+use poise::serenity_prelude as serenity;
+use serde::{Deserialize, Serialize};
+use base64::{Engine as _, engine::general_purpose};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Context<'a> = poise::Context<'a, Data, Error>;
+
+struct Data {}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct ServerConfig {
+    server_name: String,
+    roles: Vec<RoleConfig>,
+    categories: Vec<String>,
+    channels: Vec<ChannelConfig>,
+    server_icon_prompt: String,
+    server_banner_prompt: String,
+    custom_emojis: Vec<EmojiConfig>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct RoleConfig {
+    name: String,
+    position: u16, // Fixed: Serenity expects u16 for role position
+    permissions: Vec<String>,
+    color: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct ChannelConfig {
+    name: String,
+    category: String,
+    #[serde(rename = "type")]
+    channel_type: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct EmojiConfig {
+    name: String,
+    prompt: String,
+}
+
+#[tokio::main]
+async fn main() {
+    dotenv::dotenv().ok();
+    let token = std::env::var("TOK").expect("Missing TOK");
+    let intents = serenity::GatewayIntents::non_privileged()
+        | serenity::GatewayIntents::GUILD_MESSAGES
+        | serenity::GatewayIntents::MESSAGE_CONTENT;
+
+    let options = poise::FrameworkOptions {
+        commands: vec![ping(), create_server()],
+        ..Default::default()
+    };
+
+    let framework = poise::Framework::builder()
+        .options(options)
+        .setup(|ctx, _ready, framework| {
+            Box::pin(async move {
+                poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                Ok(Data {})
+            })
+        })
+        .build();
+
+    let mut client = serenity::ClientBuilder::new(token, intents)
+        .framework(framework)
+        .await
+        .unwrap();
+
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".to_string());
+    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port))
+        .await
+        .expect("Failed to bind to port");
+    
+    let app = axum::Router::new()
+        .route("/", axum::routing::get(|| async { "Bot is alive!" }));
+
+    println!("Listening on port {}", port);
+
+    tokio::join!(
+        async {
+            if let Err(e) = client.start().await {
+                eprintln!("Client error: {:?}", e);
+            }
+        },
+        async {
+            let _ = axum::serve(listener, app).await;
+        }
+    );
+}
+
+#[poise::command(slash_command, prefix_command)]
+async fn ping(ctx: Context<'_>) -> Result<(), Error> {
+    ctx.say("Pong!").await?;
+    Ok(())
+}
+
+#[poise::command(slash_command)]
+async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
+    ctx.defer().await?;
+
+    let guild_id = ctx.guild_id().ok_or("Must be used in a server")?;
+    let guild = guild_id.to_partial_guild(ctx).await?;
+
+    let is_community = guild.features.iter().any(|f| f == "COMMUNITY");
+    let server_type = if is_community {
+        "Community Server (NO voice channels allowed)"
+    } else {
+        "Regular Server"
+    };
+
+    let config = generate_server_config(&theme, server_type, is_community).await?;
+
+    // 1. Set server name
+    guild_id.edit(ctx, serenity::builder::EditGuild::new().name(&config.server_name)).await?;
+    tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+    // 2. Set server icon
+    if let Ok(icon_bytes) = generate_image(&config.server_icon_prompt).await {
+        let icon = serenity::builder::CreateAttachment::bytes(icon_bytes, "icon.png");
+        guild_id.edit(ctx, serenity::builder::EditGuild::new().icon(Some(&icon))).await?;
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    }
+
+    // 3. Set server banner (if not community)
+    if !is_community {
+        if let Ok(banner_bytes) = generate_image(&config.server_banner_prompt).await {
+            let banner_base64 = general_purpose::STANDARD.encode(&banner_bytes);
+            guild_id.edit(ctx, serenity::builder::EditGuild::new().banner(Some(banner_base64))).await?;
+            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        }
+    }
+
+    // 4. Create roles
+    for role_config in &config.roles {
+        let mut permissions = serenity::model::Permissions::empty();
+        for perm in &role_config.permissions {
+            permissions |= parse_permission(perm);
+        }
+
+        let mut role_builder = serenity::builder::EditRole::new()
+            .name(&role_config.name)
+            .position(role_config.position) // Now correctly u16
+            .permissions(permissions);
+
+        if let Some(color_str) = &role_config.color {
+            if let Ok(color) = u32::from_str_radix(color_str.trim_start_matches('#'), 16) {
+                role_builder = role_builder.colour(color);
+            }
+        }
+
+        guild_id.create_role(ctx, role_builder).await?;
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    }
+
+    // 5. Create categories
+    let mut category_ids = std::collections::HashMap::new();
+    for cat_name in &config.categories {
+        let channel = guild_id.create_channel(
+            ctx, 
+            serenity::builder::CreateChannel::new(cat_name).kind(serenity::model::channel::ChannelType::Category)
+        ).await?;
+        category_ids.insert(cat_name.clone(), channel.id);
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    }
+
+    // 6. Create channels
+    for channel_config in &config.channels {
+        if is_community && channel_config.channel_type == "voice" {
+            continue;
+        }
+
+        let category_id = category_ids.get(&channel_config.category).copied();
+        let channel_type = if channel_config.channel_type == "voice" {
+            serenity::model::channel::ChannelType::Voice
+        } else {
+            serenity::model::channel::ChannelType::Text
+        };
+
+        // Conditionally apply category to avoid Option<ChannelId> type mismatch
+        let mut channel_builder = serenity::builder::CreateChannel::new(&channel_config.name)
+            .kind(channel_type);
+            
+        if let Some(cat_id) = category_id {
+            channel_builder = channel_builder.category(cat_id);
+        }
+
+        guild_id.create_channel(ctx, channel_builder).await?;
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    }
+
+    // 7. Create custom emojis
+    for emoji_config in &config.custom_emojis {
+        if let Ok(emoji_bytes) = generate_image(&emoji_config.prompt).await {
+            let emoji_data = format!("data:image/png;base64,{}", general_purpose::STANDARD.encode(&emoji_bytes));
+            let _ = guild_id.create_emoji(ctx.http(), &emoji_config.name, &emoji_data).await;
+            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        }
+    }
+
+    let server_type_msg = if is_community { "Community" } else { "Regular" };
+        config.server_name, server_type_msg, config.custom_emojis.len())).await?;
+    
+    Ok(())
+
+async fn generate_server_config(theme: &str, server_type: &str, is_community: bool) -> Result<ServerConfig, Error> {
+    let api_key = std::env::var("AI").expect("Missing AI");
+    let client = reqwest::Client::new();
+
+    let channel_rules = if is_community {
+        "NO voice channels allowed. Only text/announcement/forum channels."
+    } else {
+        "Can have both text and voice channels."
+    };
+
+    let json_template = "{\n  \"server_name\": \"Name here\",\n  \"roles\": [\n    {\"name\": \"Admin\", \"position\": 10, \"permissions\": [\"ADMINISTRATOR\"], \"color\": \"#FF0000\"},\n    {\"name\": \"Member\", \"position\": 1, \"permissions\": [\"VIEW_CHANNEL\", \"SEND_MESSAGES\"], \"color\": \"#00FF00\"}\n  ],\n  \"categories\": [\"Category1\", \"Category2\"],\n  \"channels\": [\n    {\"name\": \"channel-name\", \"category\": \"Category1\", \"type\": \"text\"}\n  ],\n  \"server_icon_prompt\": \"A detailed description for generating a server icon\",\n  \"server_banner_prompt\": \"A detailed description for generating a server banner\",\n  \"custom_emojis\": [\n    {\"name\": \"emoji_name\", \"prompt\": \"A detailed description for generating this emoji\"}\n  ]\n}";
+
+    let system_prompt = format!(
+        "You are a Discord server architect. Given a theme, create a complete server structure.\n\
+        Server Type: {}\n\
+        {}\n\n\
+        Return ONLY valid JSON in this exact format (no markdown, no code blocks):\n\
+        {}\n\n\
+        For roles: position (higher = higher in hierarchy, max 255), permissions (ADMINISTRATOR, MANAGE_GUILD, KICK_MEMBERS, BAN_MEMBERS, MANAGE_CHANNELS, MANAGE_MESSAGES, VIEW_CHANNEL, SEND_MESSAGES, etc.), color (hex code).\n\
+        Create 5-8 roles, 3-5 categories, 8-15 channels, 5-10 emojis. Make image prompts detailed and thematic.",
+        server_type, channel_rules, json_template
+    );
+
+    let response = client
+        .post(format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={}", api_key))
+        .json(&serde_json::json!({
+            "contents": [{"parts": [{"text": format!("Theme: {}", theme)}]}],
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "generationConfig": {"temperature": 0.7}
+        }))
+        .send()
+        .await?
+        .json::<serde_json::Value>()
+        .await?;
+
+    let content = response["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .ok_or("Invalid Gemini response")?;
+
+    let json_str = if content.contains("```json") {
+        content.split("```json").nth(1).unwrap().split("```").next().unwrap().trim()
+    } else if content.contains("```") {
+        content.split("```").nth(1).unwrap().split("```").next().unwrap().trim()
+    } else {
+        content.trim()
+    };
+
+    Ok(serde_json::from_str(json_str)?)
+}
+
+async fn generate_image(prompt: &str) -> Result<Vec<u8>, Error> {
+    let api_key = std::env::var("AI").expect("Missing AI");
+    let client = reqwest::Client::new();
+
+    let response = client
+        .post(format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-preview-image-generation:generateContent?key={}", api_key))
+        .json(&serde_json::json!({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}
+        }))
+        .send()
+        .await?
+        .json::<serde_json::Value>()
+        .await?;
+
+    let parts = response["candidates"][0]["content"]["parts"].as_array()
+        .ok_or("Invalid image response")?;
+
+    for part in parts {
+        if let Some(inline_data) = part.get("inlineData") {
+            if let Some(b64) = inline_data["data"].as_str() {
+                return Ok(general_purpose::STANDARD.decode(b64)?);
+            }
+        }
+    }
+
+    Err("No image data in response".into())
+}
+
+fn parse_permission(perm: &str) -> serenity::model::Permissions {
+    match perm.to_uppercase().as_str() {
+        "ADMINISTRATOR" => serenity::model::Permissions::ADMINISTRATOR,
+        "MANAGE_GUILD" => serenity::model::Permissions::MANAGE_GUILD,
+        "MANAGE_CHANNELS" => serenity::model::Permissions::MANAGE_CHANNELS,
+        "MANAGE_MESSAGES" => serenity::model::Permissions::MANAGE_MESSAGES,
+        "MANAGE_ROLES" => serenity::model::Permissions::MANAGE_ROLES,
+        "KICK_MEMBERS" => serenity::model::Permissions::KICK_MEMBERS,
+        "BAN_MEMBERS" => serenity::model::Permissions::BAN_MEMBERS,
+        "VIEW_CHANNEL" => serenity::model::Permissions::VIEW_CHANNEL,
+        "SEND_MESSAGES" => serenity::model::Permissions::SEND_MESSAGES,
+        "EMBED_LINKS" => serenity::model::Permissions::EMBED_LINKS,
+        "ATTACH_FILES" => serenity::model::Permissions::ATTACH_FILES,
+        "READ_MESSAGE_HISTORY" => serenity::model::Permissions::READ_MESSAGE_HISTORY,
+        "MENTION_EVERYONE" => serenity::model::Permissions::MENTION_EVERYONE,
+        "USE_EXTERNAL_EMOJIS" => serenity::model::Permissions::USE_EXTERNAL_EMOJIS,
+        "CONNECT" => serenity::model::Permissions::CONNECT,
+        "SPEAK" => serenity::model::Permissions::SPEAK,
+        "MUTE_MEMBERS" => serenity::model::Permissions::MUTE_MEMBERS,
+        "DEAFEN_MEMBERS" => serenity::model::Permissions::DEAFEN_MEMBERS,
+        "MOVE_MEMBERS" => serenity::model::Permissions::MOVE_MEMBERS,
+        _ => serenity::model::Permissions::empty(),
+    }
+}
