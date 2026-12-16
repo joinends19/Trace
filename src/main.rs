@@ -200,7 +200,7 @@ async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
     }
 
     let server_type_msg = if is_community { "Community" } else { "Regular" };
-        config.server_name, server_type_msg, config.custom_emojis.len())).await?;
+        config.server_name, server_type_msg, config.custom_emojis.len().await?;
     
     Ok(())
 
@@ -241,7 +241,7 @@ async fn generate_server_config(theme: &str, server_type: &str, is_community: bo
 
     let content = response["candidates"][0]["content"]["parts"][0]["text"]
         .as_str()
-        .ok_or("Invalid Gemini response")?;
+        .ok_or("Invalid AI response")?;
 
     let json_str = if content.contains("```json") {
         content.split("```json").nth(1).unwrap().split("```").next().unwrap().trim()
