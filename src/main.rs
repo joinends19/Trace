@@ -173,14 +173,14 @@ async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
 
     let bot_permissions = bot_member
         .as_ref()
-        .and_then(|m| guild.role_permutations().ok().or(None))
-        .map(|_| {
+        .map(|m| {
             let mut perms = serenity::model::Permissions::empty();
-            if let Some(m) = &bot_member {
-                for r in &m.roles {
-                    if let Some(role) = guild_roles.get(r) {
-                        perms |= role.permissions;
-                    }
+            if let Some(everyone_role) = guild_roles.get(&serenity::model::id::RoleId::new(guild_id.get())) {
+                perms |= everyone_role.permissions;
+            }
+            for r in &m.roles {
+                if let Some(role) = guild_roles.get(r) {
+                    perms |= role.permissions;
                 }
             }
             perms
