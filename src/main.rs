@@ -85,8 +85,7 @@ async fn main() {
             }
         },
         async {
-        let mut _ = axum::serve(listener, app).await;
-        }    
+            let mut _ = axum::serve(listener, app).await;
         }
     );
 }
@@ -100,7 +99,7 @@ async fn ping(ctx: Context<'_>) -> Result<(), Error> {
 #[poise::command(slash_command)]
 async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
     ctx.defer().await?;
-}
+
     let guild_id = ctx.guild_id().ok_or("Must be used in a server")?;
     let guild = guild_id.to_partial_guild(ctx).await?;
 
@@ -193,7 +192,7 @@ async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
 
     // 7. Create custom emojis
     for emoji_config in &config.custom_emojis {
-        if let Ok(emoji_bytes) = generate_image(&emoji_config.prompt).await {
+        if let Ok(emoji_bytes) = generate_image(&config.emoji_prompt(emoji_config)).await {
             let emoji_data = format!("data:image/png;base64,{}", general_purpose::STANDARD.encode(&emoji_bytes));
             let _ = guild_id.create_emoji(ctx.http(), &emoji_config.name, &emoji_data).await;
             tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -201,9 +200,20 @@ async fn create_server(ctx: Context<'_>, theme: String) -> Result<(), Error> {
     }
 
     let server_type_msg = if is_community { "Community" } else { "Regular" };
-        config.server_name, server_type_msg, config.custom_emojis.len().await?;
+    ctx.say(format!("Created server '{}' ({}) with {} emojis!", config.server_name, server_type_msg, config.custom_emojis.len())).await?;
     
     Ok(())
+}
+
+trait EmojiConfigExt {
+    fn emoji_prompt(&self, emoji: &EmojiConfig) -> String;
+}
+
+impl EmojiConfigExt for ServerConfig {
+    fn emoji_prompt(&self, emoji: &EmojiConfig) -> String {
+        emoji.prompt.clone()
+    }
+}
 
 async fn generate_server_config(theme: &str, server_type: &str, is_community: bool) -> Result<ServerConfig, Error> {
     let api_key = std::env::var("AI").expect("Missing AI");
