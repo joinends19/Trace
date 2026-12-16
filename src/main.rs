@@ -85,7 +85,7 @@ async fn main() {
             }
         },
         async {
-            let mut _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, app).await;
         }
     );
 }
