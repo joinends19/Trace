@@ -238,60 +238,142 @@ async fn generate_server_config(theme: &str, server_type: &str, is_community: bo
         server_type, channel_rules, json_template
     );
 
-    let response = client
-        .post(format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={}", api_key))
-        .json(&serde_json::json!({
-            "contents": [{"parts": [{"text": format!("Theme: {}", theme)}]}],
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "generationConfig": {"temperature": 0.7}
-        }))
-        .send()
-        .await?
-        .json::<serde_json::Value>()
-        .await?;
+    let mut last_err: Option<Error> = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(2000 * attempt)).await;
+        }
 
-    let content = response["candidates"][0]["content"]["parts"][0]["text"]
-        .as_str()
-        .ok_or("Invalid AI response")?;
+        let res = client
+            .post(format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key={}", api_key))
+            .json(&serde_json::json!({
+                "contents": [{"parts": [{"text": format!("Theme: {}", theme)}]}],
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "generationConfig": {
+                    "temperature": 0.7,
+                    "responseMimeType": "application/json"
+                }
+            }))
+            .send()
+            .await;
 
-    let json_str = if content.contains("```json") {
-        content.split("```json").nth(1).unwrap().split("```").next().unwrap().trim()
-    } else if content.contains("```") {
-        content.split("```").nth(1).unwrap().split("```").next().unwrap().trim()
-    } else {
-        content.trim()
-    };
+        let response = match res {
+            Ok(r) => match r.json::<serde_json::Value>().await {
+                Ok(json) => json,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    continue;
+                }
+            },
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
+        };
 
-    Ok(serde_json::from_str(json_str)?)
+        if let Some(err) = response.get("error") {
+            last_err = Some(format!("API error: {:?}", err).into());
+            continue;
+        }
+
+        let content = match response.pointer("/candidates/0/content/parts/0/text").and_then(|v| v.as_str()) {
+            Some(c) => c,
+            None => {
+                last_err = Some("Invalid AI response: missing text field".into());
+                continue;
+            }
+        };
+
+        let json_str = if let Some(start) = content.find("```json") {
+            let after = &content[start + 7..];
+            match after.find("```") {
+                Some(end) => after[..end].trim(),
+                None => after.trim(),
+            }
+        } else if let Some(start) = content.find("```") {
+            let after = &content[start + 3..];
+            match after.find("```") {
+                Some(end) => after[..end].trim(),
+                None => after.trim(),
+            }
+        } else {
+            content.trim()
+        };
+
+        match serde_json::from_str::<ServerConfig>(json_str) {
+            Ok(config) => return Ok(config),
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "Failed to generate server config after retries".into()))
 }
 
 async fn generate_image(prompt: &str) -> Result<Vec<u8>, Error> {
     let api_key = std::env::var("AI").expect("Missing AI");
     let client = reqwest::Client::new();
 
-    let response = client
-        .post(format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-preview-image-generation:generateContent?key={}", api_key))
-        .json(&serde_json::json!({
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}
-        }))
-        .send()
-        .await?
-        .json::<serde_json::Value>()
-        .await?;
+    let mut last_err: Option<Error> = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(2000 * attempt)).await;
+        }
 
-    let parts = response["candidates"][0]["content"]["parts"].as_array()
-        .ok_or("Invalid image response")?;
+        let res = client
+            .post(format!("https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict?key={}", api_key))
+            .json(&serde_json::json!({
+                "instances": [{"prompt": prompt}],
+                "parameters": {
+                    "sampleCount": 1,
+                    "aspectRatio": "1:1"
+                }
+            }))
+            .send()
+            .await;
 
-    for part in parts {
-        if let Some(inline_data) = part.get("inlineData") {
-            if let Some(b64) = inline_data["data"].as_str() {
-                return Ok(general_purpose::STANDARD.decode(b64)?);
+        let response = match res {
+            Ok(r) => match r.json::<serde_json::Value>().await {
+                Ok(json) => json,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    continue;
+                }
+            },
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
             }
+        };
+
+        if let Some(predictions) = response.get("predictions").and_then(|p| p.as_array()) {
+            if let Some(first) = predictions.first() {
+                if let Some(b64) = first.get("bytesBase64Encoded").and_then(|b| b.as_str()) {
+                    return Ok(general_purpose::STANDARD.decode(b64)?);
+                }
+            }
+        }
+
+        if let Some(parts) = response.pointer("/candidates/0/content/parts").and_then(|p| p.as_array()) {
+            for part in parts {
+                if let Some(inline_data) = part.get("inlineData") {
+                    if let Some(b64) = inline_data.get("data").and_then(|d| d.as_str()) {
+                        return Ok(general_purpose::STANDARD.decode(b64)?);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = response.get("error") {
+            last_err = Some(format!("Image API error: {:?}", err).into());
+        } else {
+            last_err = Some("No image data in response".into());
         }
     }
 
-    Err("No image data in response".into())
+    Err(last_err.unwrap_or_else(|| "Failed to generate image after retries".into()))
 }
 
 fn parse_permission(perm: &str) -> serenity::model::Permissions {
