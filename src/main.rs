@@ -306,16 +306,22 @@ async fn generate_server_config(theme: &str, server_type: &str, is_community: bo
         "Can have both text and voice channels."
     };
 
-    let json_template = "{\n  \"server_name\": \"Name here\",\n  \"roles\": [\n    {\"name\": \"Admin\", \"position\": 10, \"permissions\": [\"ADMINISTRATOR\"], \"color\": \"#FF0000\"},\n    {\"name\": \"Member\", \"position\": 1, \"permissions\": [\"VIEW_CHANNEL\", \"SEND_MESSAGES\"], \"color\": \"#00FF00\"}\n  ],\n  \"categories\": [\"Category1\", \"Category2\"],\n  \"channels\": [\n    {\"name\": \"channel-name\", \"category\": \"Category1\", \"type\": \"text\"}\n  ],\n  \"server_icon_prompt\": \"A detailed description for generating a server icon\",\n  \"server_banner_prompt\": \"A detailed description for generating a server banner\",\n  \"custom_emojis\": [\n    {\"name\": \"emoji_name\", \"prompt\": \"A detailed description for generating this emoji\"}\n  ]\n}";
+    let json_template = "{\n  \"server_name\": \"Clean Server Name\",\n  \"roles\": [\n    {\"name\": \"Admin\", \"position\": 10, \"permissions\": [\"ADMINISTRATOR\"], \"color\": \"#FF0000\"},\n    {\"name\": \"Member\", \"position\": 1, \"permissions\": [\"VIEW_CHANNEL\", \"SEND_MESSAGES\"], \"color\": \"#00FF00\"}\n  ],\n  \"categories\": [\"Welcome\", \"General\"],\n  \"channels\": [\n    {\"name\": \"general\", \"category\": \"General\", \"type\": \"text\"}\n  ],\n  \"server_icon_prompt\": \"Clean modern vector icon representing the theme\",\n  \"server_banner_prompt\": \"Cinematic landscape wallpaper representing the theme\",\n  \"custom_emojis\": [\n    {\"name\": \"star\", \"prompt\": \"A vibrant golden star emoji with transparent background\"}\n  ]\n}";
 
     let system_prompt = format!(
-        "You are a Discord server architect. Given a theme, create a complete server structure.\n\
+        "You are an expert Discord server architect and designer. Given a theme, create a coherent, tasteful, and polished server layout.\n\
         Server Type: {}\n\
         {}\n\n\
-        Return ONLY valid JSON in this exact format (no markdown, no code blocks):\n\
+        DESIGN AND NAMING GUIDELINES:\n\
+        - Keep names clean, concise, and professional. Avoid redundant, repetitive, doubled, or tripled compound words (e.g., use 'announcements', NOT 'server-news-announcements-updates'; use 'general', NOT 'general-chat-lounge-discussion').\n\
+        - Channel names must use clean lower-kebab-case (e.g., 'rules', 'resources', 'general', 'bot-commands').\n\
+        - Categories should be clear and distinct (e.g., 'Information', 'Text Channels', 'Voice Lounges').\n\
+        - Roles should form an orderly hierarchy without clutter or excessive duplicate roles.\n\
+        - Emoji names must be concise alphanumeric snake_case (e.g., 'fire_heart', 'cool_gem').\n\n\
+        Return ONLY valid JSON matching this schema (no markdown formatting, no code block backticks):\n\
         {}\n\n\
         For roles: position (higher = higher in hierarchy, max 255), permissions (ADMINISTRATOR, MANAGE_GUILD, KICK_MEMBERS, BAN_MEMBERS, MANAGE_CHANNELS, MANAGE_MESSAGES, VIEW_CHANNEL, SEND_MESSAGES, etc.), color (hex code).\n\
-        Create 5-8 roles, 3-5 categories, 8-15 channels, 5-10 emojis. Make image prompts detailed and thematic.",
+        Create 5-8 roles, 3-5 categories, 8-15 channels, 5-10 emojis. Ensure prompts for icon, banner, and emojis describe high-aesthetic, professional graphics.",
         server_type, channel_rules, json_template
     );
 
@@ -331,7 +337,7 @@ async fn generate_server_config(theme: &str, server_type: &str, is_community: bo
                 "contents": [{"parts": [{"text": format!("Theme: {}", theme)}]}],
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "generationConfig": {
-                    "temperature": 0.7,
+                    "temperature": 0.4,
                     "responseMimeType": "application/json"
                 }
             }))
