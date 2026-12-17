@@ -326,7 +326,7 @@ async fn generate_server_config(theme: &str, server_type: &str, is_community: bo
         }
 
         let res = client
-            .post(format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={}", api_key))
+            .post(format!("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key={}", api_key))
             .json(&serde_json::json!({
                 "contents": [{"parts": [{"text": format!("Theme: {}", theme)}]}],
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
